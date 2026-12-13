@@ -1,0 +1,274 @@
+# Deploy the loader to ajaxsearchpro.com's wp-content/mu-plugins on the new server (server1b, the server1 rebuild:
+# wpdreams/hq#85), on demand only. The whole mu-plugins folder is the target, and rsync --delete makes it exactly:
+#   load.php                                         written here: WordPress loads mu-plugins' top-level PHP files only
+#   wpmu-selective-plugin-loader/plugin.php, src/    the repo's shipped files (README.md and LICENSE stay out, as live)
+# plus .deployed-commit and .deployed-manifest. Two jobs: `build` stages that folder, writes its manifest and hands it
+# on as an artifact, with no NEW_* secret; `upload` runs on a fresh runner with only the NEW_* secrets, proves the
+# folder against its own manifest before any key is written, then rsyncs it. The old server has no deploy route here,
+# so the target `old` is refused (server1-build's README, "Deploy routes").
+#
+# Secrets (Settings -> Secrets and variables -> Actions), all for the new server and read only by `upload`:
+#   NEW_ADDRESS      the server's address
+#   NEW_USER         the site's login user: ajaxsearchpro.com-code (its CODE_USER, which owns the code tree)
+#   NEW_KEY          the private half of this repo's deploy key (server1-build installs the public half for NEW_USER)
+#   NEW_PATH         the mu-plugins folder, ending in /wp-content/mu-plugins (rsync --delete runs there)
+#   NEW_KNOWN_HOSTS  the server's known_hosts line(s), for the NEW_ADDRESS value
+name: Deploy
+
+on:
+  # A manual run only. `ref` deploys an earlier main commit (a rollback); empty deploys the latest main. `target` must
+  # be new: empty means the DEPLOY_TARGET repository variable, else old, and old is refused.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit on main to deploy (empty = the latest main)'
+        required: false
+        default: ''
+      target:
+        description: 'Server: new (old is refused here; empty = the DEPLOY_TARGET variable, else old)'
+        required: false
+        default: ''
+
+# One deploy at a time, both jobs: a second run waits for the running one instead of cutting it off mid-rsync.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.stage.outputs.commit }}
+
+    steps:
+      # An accident guard: the workflow (and the writer it carries) runs only from the default branch. The `ref` input
+      # picks the commit that is deployed, and is checked below.
+      - name: Refuse a run from another branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Run this workflow from the default branch; the ref input picks an older commit of it"
+            exit 1
+          fi
+
+      # The target: the `target` input, else the DEPLOY_TARGET repository variable, else old. Only new deploys here.
+      - name: Check the deploy target
+        env:
+          TARGET: ${{ inputs.target || vars.DEPLOY_TARGET || 'old' }}
+        run: |
+          case "$TARGET" in
+            new) echo "Deploying to the new server (server1b)" ;;
+            old) echo "::error::This workflow deploys only to the new server: set target to new (empty means the DEPLOY_TARGET variable, else old)"; exit 1 ;;
+            *) echo "::error::The target must be new (old is refused here): the target input, else the DEPLOY_TARGET variable"; exit 1 ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A rollback may only deploy something already released: a commit on main.
+      - name: Refuse a ref that is not on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::The ref input must be a commit on main"
+            exit 1
+          fi
+
+      # The upload, staged in one folder: load.php (two lines, LF) and the loader folder. The deploy-manifest writer
+      # adds .deployed-commit (the commit checked out; with `ref`, that one) and .deployed-manifest, so both travel
+      # with the code, and copies them into $RUNNER_TEMP/deployed for the artifact below. The writer comes from this
+      # workflow's own commit, so a rollback to a commit from before it still writes the two files (server1-build's
+      # README, "Deploy routes"). A tree the new server could not verify (a symlink, say) stops the deploy here.
+      # First, plugin.php must hold the site's own plugin map, not the sample map it ships with (its Step 2 URLs
+      # /another-events-page/ and /my-custom-elementor-page1/): the sample would load the wrong plugins on
+      # ajaxsearchpro.com (wpdreams/hq#76). A plugin.php grep cannot read stops the deploy too.
+      - name: Stage the upload and write its manifest
+        id: stage
+        run: |
+          set -euo pipefail
+          rc=0
+          grep -q -F -e '/another-events-page/' -e '/my-custom-elementor-page1/' -- plugin.php || rc=$?
+          case "$rc" in
+            0) echo "::error::plugin.php still holds its shipped sample map: give it ajaxsearchpro.com's own map first (wpdreams/hq#76)"; exit 1 ;;
+            1) ;;
+            *) echo "::error::plugin.php could not be read"; exit 1 ;;
+          esac
+          commit=$(git rev-parse HEAD)
+          stage="$RUNNER_TEMP/server1b-stage"
+          mkdir -p "$stage/wpmu-selective-plugin-loader" "$RUNNER_TEMP/server1b-writer"
+          printf '%s\n' '<?php // mu-plugins/load.php' \
+            "require WPMU_PLUGIN_DIR . '/wpmu-selective-plugin-loader/plugin.php';" >"$stage/load.php"
+          cp -R plugin.php src "$stage/wpmu-selective-plugin-loader/"
+          git cat-file blob "$GITHUB_SHA:.github/server1b/deployed-manifest.sh" >"$RUNNER_TEMP/server1b-writer/deployed-manifest.sh"
+          bash "$RUNNER_TEMP/server1b-writer/deployed-manifest.sh" "$stage" "$commit" "$RUNNER_TEMP/deployed"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+
+      # CI's copy of the manifest, kept before anything is sent: the new server's tree is checked against it.
+      # overwrite: a re-run of a failed deploy job would otherwise fail on its own earlier artifact of that name.
+      - name: Keep CI's copy of the manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployed-${{ steps.stage.outputs.commit }}
+          path: ${{ runner.temp }}/deployed
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: true
+
+      # The staged folder itself, for `upload`. include-hidden-files: v4 drops dotfiles by default, and the folder's
+      # .deployed-commit and .deployed-manifest must travel. A day is enough: `upload` runs next.
+      - name: Hand the staged upload to the upload job
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-${{ steps.stage.outputs.commit }}
+          path: ${{ runner.temp }}/server1b-stage
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  upload:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      # The commit `build` staged, before it names the artifact and goes to the writer.
+      - name: Check the build's commit
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The build job did not hand on a commit sha"
+            exit 1
+          fi
+
+      # The writer only, from this workflow's own commit: nothing else of the repo is checked out or run here.
+      # Fetched before the download, so nothing the download writes can stand in for it.
+      - name: Fetch the manifest writer
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: server1b-writer
+          sparse-checkout: |
+            .github/server1b/deployed-manifest.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # The writer's bytes, out of git and into $RUNNER_TEMP before the download, their sha256 kept as a step output
+      # (held by the runner, not on disk). The byte check runs this copy only while it still has that sha256, so nothing
+      # depends on download-artifact keeping what it extracts inside its path.
+      - name: Keep the writer
+        id: writer
+        run: |
+          set -euo pipefail
+          git -C server1b-writer cat-file blob "$GITHUB_SHA:.github/server1b/deployed-manifest.sh" >"$RUNNER_TEMP/server1b-writer.sh"
+          sum=$(sha256sum <"$RUNNER_TEMP/server1b-writer.sh" | cut -c1-64)
+          echo "sha256=$sum" >>"$GITHUB_OUTPUT"
+
+      # The artifact round trip drops empty folders and every file mode (files come back 644, folders 755). Neither
+      # matters: the manifest lists files only, and rsync --chmod below sets the modes on the server.
+      - name: Download the staged upload
+        uses: actions/download-artifact@v4
+        with:
+          name: staged-${{ needs.build.outputs.commit }}
+          path: ${{ runner.temp }}/server1b-stage
+
+      # The download, proven before any key is written or ssh runs: the writer kept above (refused if its sha256 changed
+      # since), run again on a copy without its two files, must write the same .deployed-commit and .deployed-manifest
+      # byte for byte. A changed byte, an extra file or a missing one makes the manifests differ. Names are compared
+      # through the manifests the writer prints from find, never taken from sha256sum's output.
+      - name: Check the download against its manifest
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          WRITER_SHA256: ${{ steps.writer.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/server1b-stage"
+          check="$RUNNER_TEMP/server1b-check"
+          writer="$RUNNER_TEMP/server1b-writer.sh"
+          if ! [[ $WRITER_SHA256 =~ ^[0-9a-f]{64}$ ]] || [ "$(sha256sum <"$writer" | cut -c1-64)" != "$WRITER_SHA256" ]; then
+            echo "::error::The manifest writer changed after it was fetched: refusing to run it"
+            exit 1
+          fi
+          for f in .deployed-commit .deployed-manifest; do
+            if [ ! -f "$stage/$f" ] || [ -L "$stage/$f" ]; then
+              echo "::error::The staged upload has no $f: refusing to deploy it"
+              exit 1
+            fi
+          done
+          mkdir "$check"
+          cp -R -- "$stage/." "$check/"
+          rm -f -- "${check:?}/.deployed-commit" "${check:?}/.deployed-manifest"
+          if ! bash "$writer" "$check" "$COMMIT" "$RUNNER_TEMP/server1b-check-art"; then
+            echo "::error::The staged upload holds what the new server could not verify: refusing to deploy it"
+            exit 1
+          fi
+          for f in .deployed-commit .deployed-manifest; do
+            if ! cmp -s -- "$stage/$f" "$check/$f"; then
+              echo "::error::The staged upload does not match its own $f (a file changed, added or removed since the build): refusing to deploy it"
+              exit 1
+            fi
+          done
+          echo "The staged upload matches its manifest"
+
+      # Every secret the upload needs: one line names each one that is not set. The path guard keeps rsync --delete
+      # off any folder but mu-plugins.
+      - name: Check the new server's secrets and path
+        env:
+          NEW_ADDRESS: ${{ secrets.NEW_ADDRESS }}
+          NEW_USER: ${{ secrets.NEW_USER }}
+          NEW_KEY: ${{ secrets.NEW_KEY }}
+          NEW_PATH: ${{ secrets.NEW_PATH }}
+          NEW_KNOWN_HOSTS: ${{ secrets.NEW_KNOWN_HOSTS }}
+        run: |
+          missing=()
+          for name in NEW_ADDRESS NEW_USER NEW_KEY NEW_PATH NEW_KNOWN_HOSTS; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Secrets not set: ${missing[*]}"
+            exit 1
+          fi
+          path=${NEW_PATH%/}
+          case "$path" in
+            /*/wp-content/mu-plugins) ;;
+            *) echo "::error::NEW_PATH must be an absolute path ending in /wp-content/mu-plugins: rsync --delete runs there"; exit 1 ;;
+          esac
+          case "$path/" in
+            */./* | */../* | *//*) echo "::error::NEW_PATH must not hold a . or .. segment or an empty one"; exit 1 ;;
+          esac
+
+      # The host key comes from NEW_KNOWN_HOSTS, never from ssh-keyscan, which trusts whatever answers. --delete makes
+      # mu-plugins exactly the staged folder (with .deployed-commit and .deployed-manifest): verify compares a folder
+      # below the site root exactly, so no other must-use plugin may live there. -c compares by content. -p with
+      # --chmod: folders 755, files 644; owner and group stay the server's. ServerAlive: a link that dies mid-transfer
+      # ends the run in about a minute instead of holding the deploy lock until the timeout.
+      - name: Upload to the new server
+        env:
+          NEW_ADDRESS: ${{ secrets.NEW_ADDRESS }}
+          NEW_USER: ${{ secrets.NEW_USER }}
+          NEW_KEY: ${{ secrets.NEW_KEY }}
+          NEW_PATH: ${{ secrets.NEW_PATH }}
+          NEW_KNOWN_HOSTS: ${{ secrets.NEW_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ssh_dir="$RUNNER_TEMP/server1b-ssh"
+          mkdir "$ssh_dir"
+          trap 'rm -rf -- "${ssh_dir:?}"' EXIT
+          printf '%s\n' "$NEW_KEY" >"$ssh_dir/key"
+          printf '%s\n' "$NEW_KNOWN_HOSTS" >"$ssh_dir/known_hosts"
+          # rsync splits ssh_cmd on whitespace: it relies on $RUNNER_TEMP holding none (true on GitHub-hosted runners).
+          ssh_cmd="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30"
+          ssh_cmd+=" -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+          ssh_cmd+=" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o GlobalKnownHostsFile=/dev/null"
+          rsync -rlptzc --delete --chmod=D755,F644 --itemize-changes -e "$ssh_cmd" \
+            "$RUNNER_TEMP/server1b-stage/" "$NEW_USER@$NEW_ADDRESS:${NEW_PATH%/}/"
