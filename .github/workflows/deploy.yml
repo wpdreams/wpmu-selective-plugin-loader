@@ -1,7 +1,8 @@
 # Deploy the loader to ajaxsearchpro.com's wp-content/mu-plugins on the new server (server1b, the server1 rebuild:
 # wpdreams/hq#85), on demand only. The whole mu-plugins folder is the target, and rsync --delete makes it exactly:
 #   load.php                                         written here: WordPress loads mu-plugins' top-level PHP files only
-#   wpmu-selective-plugin-loader/plugin.php, src/    the repo's shipped files (README.md and LICENSE stay out, as live)
+#   wpmu-selective-plugin-loader/plugin.php          the site's own plugin map, sites/ajaxsearchpro.com/plugin.php here
+#   wpmu-selective-plugin-loader/src/                the repo's shipped class (README.md and LICENSE stay out, as live)
 # plus .deployed-commit and .deployed-manifest. Two jobs: `build` stages that folder, writes its manifest and hands it
 # on as an artifact, with no NEW_* secret; `upload` runs on a fresh runner with only the NEW_* secrets, proves the
 # folder against its own manifest before any key is written, then rsyncs it. The old server has no deploy route here,
@@ -87,26 +88,26 @@ jobs:
       # with the code, and copies them into $RUNNER_TEMP/deployed for the artifact below. The writer comes from this
       # workflow's own commit, so a rollback to a commit from before it still writes the two files (server1-build's
       # README, "Deploy routes"). A tree the new server could not verify (a symlink, say) stops the deploy here.
-      # First, plugin.php must hold the site's own plugin map, not the sample map it ships with (its Step 2 URLs
-      # /another-events-page/ and /my-custom-elementor-page1/): the sample would load the wrong plugins on
-      # ajaxsearchpro.com (wpdreams/hq#76). A plugin.php grep cannot read stops the deploy too.
+      # plugin.php is the site's own map, sites/ajaxsearchpro.com/plugin.php: the repo's plugin.php is the sample for
+      # other users and would load the wrong plugins there. A commit without the site's map is refused, and
+      # tests/loader.php checks the map and the class before anything is staged.
       - name: Stage the upload and write its manifest
         id: stage
         run: |
           set -euo pipefail
-          rc=0
-          grep -q -F -e '/another-events-page/' -e '/my-custom-elementor-page1/' -- plugin.php || rc=$?
-          case "$rc" in
-            0) echo "::error::plugin.php still holds its shipped sample map: give it ajaxsearchpro.com's own map first (wpdreams/hq#76)"; exit 1 ;;
-            1) ;;
-            *) echo "::error::plugin.php could not be read"; exit 1 ;;
-          esac
+          map=sites/ajaxsearchpro.com/plugin.php
+          if [ ! -f "$map" ] || [ -L "$map" ]; then
+            echo "::error::This commit has no $map (the site's own plugin map): pick a later one"
+            exit 1
+          fi
+          php tests/loader.php
           commit=$(git rev-parse HEAD)
           stage="$RUNNER_TEMP/server1b-stage"
           mkdir -p "$stage/wpmu-selective-plugin-loader" "$RUNNER_TEMP/server1b-writer"
           printf '%s\n' '<?php // mu-plugins/load.php' \
             "require WPMU_PLUGIN_DIR . '/wpmu-selective-plugin-loader/plugin.php';" >"$stage/load.php"
-          cp -R plugin.php src "$stage/wpmu-selective-plugin-loader/"
+          cp "$map" "$stage/wpmu-selective-plugin-loader/plugin.php"
+          cp -R src "$stage/wpmu-selective-plugin-loader/"
           git cat-file blob "$GITHUB_SHA:.github/server1b/deployed-manifest.sh" >"$RUNNER_TEMP/server1b-writer/deployed-manifest.sh"
           bash "$RUNNER_TEMP/server1b-writer/deployed-manifest.sh" "$stage" "$commit" "$RUNNER_TEMP/deployed"
           echo "commit=$commit" >>"$GITHUB_OUTPUT"

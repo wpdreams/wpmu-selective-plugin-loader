@@ -30,8 +30,8 @@ in your favourite editor (or even notepad) and let's get to it.
 After the line `//  ONLY EDIT BELOW:` you will find the init class and it accepts two array parameters:
   1. Plugins to disable by default
   2. List of URLs where specific plugins should be enabled.
-     1. **IMPORTANT** Parts of URL are also matched!
-     2. Use regex expressions for extra control [PHP preg-match docs](https://www.php.net/manual/en/function.preg-match.php)
+     1. **IMPORTANT** Parts of URL are also matched! Plain text also matches the query string (the part after the `?`), so `'wc-ajax'` matches `/?wc-ajax=get_refreshed_fragments`
+     2. Use regex expressions for extra control [PHP preg-match docs](https://www.php.net/manual/en/function.preg-match.php). They are matched on the path only, without the query string
 
 ### Example 1
 You want to disable WooCommerce everywhere, except for the shop page and the product pages.
