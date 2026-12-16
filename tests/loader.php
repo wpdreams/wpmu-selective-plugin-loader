@@ -19,6 +19,7 @@ require __DIR__ . '/../src/SelectivePluginLoader.php';
 $plugins = array(
 	'ajax-search-pro/ajax-search-pro.php',
 	'elementor/elementor.php',
+	'elementor-pro/elementor-pro.php',
 	'generateblocks/plugin.php',
 	'the-events-calendar/the-events-calendar.php',
 	'woocommerce/woocommerce.php',
@@ -56,8 +57,8 @@ $regex = function ( $pattern ) {
 	};
 };
 
-$all    = 'ajax-search-pro elementor generateblocks the-events-calendar woocommerce wordpress-seo';
-$no_woo = 'ajax-search-pro elementor generateblocks the-events-calendar wordpress-seo';
+$all    = 'ajax-search-pro elementor elementor-pro generateblocks the-events-calendar woocommerce wordpress-seo';
+$no_woo = 'ajax-search-pro elementor elementor-pro generateblocks the-events-calendar wordpress-seo';
 $base   = 'ajax-search-pro wordpress-seo';
 
 $cases = array(
@@ -66,13 +67,16 @@ $cases = array(
 	array( 'a normal page', $base, active( '/pricing/?utm_source=x', $site ) ),
 	array( 'the shop', 'ajax-search-pro woocommerce wordpress-seo', active( '/shop/', $site ) ),
 	array( 'the events page', 'ajax-search-pro the-events-calendar wordpress-seo', active( '/events-search-and-filter/', $site ) ),
-	array( 'an Elementor page', 'ajax-search-pro elementor woocommerce wordpress-seo', active( '/elementor-live-filter/', $site ) ),
+	array( 'an Elementor page', 'ajax-search-pro elementor elementor-pro woocommerce wordpress-seo', active( '/elementor-live-filter/', $site ) ),
+	array( 'the Elementor product page', 'ajax-search-pro elementor elementor-pro woocommerce wordpress-seo', active( '/elementor-live-product-filter/', $site ) ),
+	array( 'the Elementor results page', 'ajax-search-pro elementor elementor-pro woocommerce wordpress-seo', active( '/elementor-results-page/?s=x', $site ) ),
+	array( 'the JetEngine page, a video only', 'ajax-search-pro elementor woocommerce wordpress-seo', active( '/jet-engine-listing-grid-filter/', $site ) ),
 	array( 'the dashboard', $all, active( '/wp-admin/plugins.php', $site ) ),
 	array( 'no address (command line)', $base, active( '', $site ) ),
 
 	// The part after the question mark counts too.
 	array( 'the WooCommerce cart call', 'ajax-search-pro woocommerce wordpress-seo', active( '/?wc-ajax=get_refreshed_fragments', $site ) ),
-	array( 'the Elementor preview', 'ajax-search-pro elementor woocommerce wordpress-seo', active( '/pricing/?elementor-preview=12', $site ) ),
+	array( 'the Elementor preview', 'ajax-search-pro elementor elementor-pro woocommerce wordpress-seo', active( '/pricing/?elementor-preview=12', $site ) ),
 
 	// A live search.
 	array( 'a search on a normal page', 'ajax-search-pro', active( '/wp-admin/admin-ajax.php', $site, array( 'asid' => '1' ) ) ),
