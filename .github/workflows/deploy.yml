@@ -1,14 +1,13 @@
-# Deploy the loader to ajaxsearchpro.com's wp-content/mu-plugins on the new server (server1b, the server1 rebuild:
+# Deploy the loader to ajaxsearchpro.com's wp-content/mu-plugins on server1b (the server1 rebuild:
 # wpdreams/hq#85), on demand only. The whole mu-plugins folder is the target, and rsync --delete makes it exactly:
 #   load.php                                         written here: WordPress loads mu-plugins' top-level PHP files only
 #   wpmu-selective-plugin-loader/plugin.php          the site's own plugin map, sites/ajaxsearchpro.com/plugin.php here
 #   wpmu-selective-plugin-loader/src/                the repo's shipped class (README.md and LICENSE stay out, as live)
 # plus .deployed-commit and .deployed-manifest. Two jobs: `build` stages that folder, writes its manifest and hands it
 # on as an artifact, with no NEW_* secret; `upload` runs on a fresh runner with only the NEW_* secrets, proves the
-# folder against its own manifest before any key is written, then rsyncs it. The old server has no deploy route here,
-# so the target `old` is refused (server1-build's README, "Deploy routes").
+# folder against its own manifest before any key is written, then rsyncs it.
 #
-# Secrets (Settings -> Secrets and variables -> Actions), all for the new server and read only by `upload`:
+# Secrets of the `server1b` environment, which only the default branch can use; all read only by `upload`:
 #   NEW_ADDRESS      the server's address
 #   NEW_USER         the site's login user: ajaxsearchpro.com-code (its CODE_USER, which owns the code tree)
 #   NEW_KEY          the private half of this repo's deploy key (server1-build installs the public half for NEW_USER)
@@ -17,16 +16,11 @@
 name: Deploy
 
 on:
-  # A manual run only. `ref` deploys an earlier main commit (a rollback); empty deploys the latest main. `target` must
-  # be new: empty means the DEPLOY_TARGET repository variable, else old, and old is refused.
+  # A manual run only. `ref` deploys an earlier main commit (a rollback); empty deploys the latest main.
   workflow_dispatch:
     inputs:
       ref:
         description: 'Commit on main to deploy (empty = the latest main)'
-        required: false
-        default: ''
-      target:
-        description: 'Server: new (old is refused here; empty = the DEPLOY_TARGET variable, else old)'
         required: false
         default: ''
 
@@ -42,6 +36,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     outputs:
       commit: ${{ steps.stage.outputs.commit }}
 
@@ -56,17 +52,6 @@ jobs:
             echo "::error::Run this workflow from the default branch; the ref input picks an older commit of it"
             exit 1
           fi
-
-      # The target: the `target` input, else the DEPLOY_TARGET repository variable, else old. Only new deploys here.
-      - name: Check the deploy target
-        env:
-          TARGET: ${{ inputs.target || vars.DEPLOY_TARGET || 'old' }}
-        run: |
-          case "$TARGET" in
-            new) echo "Deploying to the new server (server1b)" ;;
-            old) echo "::error::This workflow deploys only to the new server: set target to new (empty means the DEPLOY_TARGET variable, else old)"; exit 1 ;;
-            *) echo "::error::The target must be new (old is refused here): the target input, else the DEPLOY_TARGET variable"; exit 1 ;;
-          esac
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -87,7 +72,7 @@ jobs:
       # adds .deployed-commit (the commit checked out; with `ref`, that one) and .deployed-manifest, so both travel
       # with the code, and copies them into $RUNNER_TEMP/deployed for the artifact below. The writer comes from this
       # workflow's own commit, so a rollback to a commit from before it still writes the two files (server1-build's
-      # README, "Deploy routes"). A tree the new server could not verify (a symlink, say) stops the deploy here.
+      # README, "Deploy routes"). A tree the server could not verify (a symlink, say) stops the deploy here.
       # plugin.php is the site's own map, sites/ajaxsearchpro.com/plugin.php: the repo's plugin.php is the sample for
       # other users and would load the wrong plugins there. A commit without the site's map is refused, and
       # tests/loader.php checks the map and the class before anything is staged.
@@ -112,7 +97,7 @@ jobs:
           bash "$RUNNER_TEMP/server1b-writer/deployed-manifest.sh" "$stage" "$commit" "$RUNNER_TEMP/deployed"
           echo "commit=$commit" >>"$GITHUB_OUTPUT"
 
-      # CI's copy of the manifest, kept before anything is sent: the new server's tree is checked against it.
+      # CI's copy of the manifest, kept before anything is sent: the server's tree is checked against it.
       # overwrite: a re-run of a failed deploy job would otherwise fail on its own earlier artifact of that name.
       - name: Keep CI's copy of the manifest
         uses: actions/upload-artifact@v4
@@ -125,6 +110,7 @@ jobs:
 
       # The staged folder itself, for `upload`. include-hidden-files: v4 drops dotfiles by default, and the folder's
       # .deployed-commit and .deployed-manifest must travel. A day is enough: `upload` runs next.
+      # After a day, a re-run of `upload` alone stops at the download, so re-run all jobs.
       - name: Hand the staged upload to the upload job
         uses: actions/upload-artifact@v4
         with:
@@ -139,6 +125,9 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    environment: server1b
+    permissions:
+      contents: read
 
     steps:
       # The commit `build` staged, before it names the artifact and goes to the writer.
@@ -209,7 +198,7 @@ jobs:
           cp -R -- "$stage/." "$check/"
           rm -f -- "${check:?}/.deployed-commit" "${check:?}/.deployed-manifest"
           if ! bash "$writer" "$check" "$COMMIT" "$RUNNER_TEMP/server1b-check-art"; then
-            echo "::error::The staged upload holds what the new server could not verify: refusing to deploy it"
+            echo "::error::The staged upload holds what the server could not verify: refusing to deploy it"
             exit 1
           fi
           for f in .deployed-commit .deployed-manifest; do
@@ -222,7 +211,7 @@ jobs:
 
       # Every secret the upload needs: one line names each one that is not set. The path guard keeps rsync --delete
       # off any folder but mu-plugins.
-      - name: Check the new server's secrets and path
+      - name: Check the server's secrets and path
         env:
           NEW_ADDRESS: ${{ secrets.NEW_ADDRESS }}
           NEW_USER: ${{ secrets.NEW_USER }}
@@ -252,7 +241,7 @@ jobs:
       # below the site root exactly, so no other must-use plugin may live there. -c compares by content. -p with
       # --chmod: folders 755, files 644; owner and group stay the server's. ServerAlive: a link that dies mid-transfer
       # ends the run in about a minute instead of holding the deploy lock until the timeout.
-      - name: Upload to the new server
+      - name: Upload to server1b
         env:
           NEW_ADDRESS: ${{ secrets.NEW_ADDRESS }}
           NEW_USER: ${{ secrets.NEW_USER }}
